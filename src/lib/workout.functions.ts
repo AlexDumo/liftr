@@ -348,17 +348,28 @@ export const getWorkout = createServerFn({ method: 'GET' })
   })
 
 export const completeWorkout = createServerFn({ method: 'POST' })
-  .validator((data: { workoutId: string }) => {
+  .validator((data: { workoutId: string; completedAt?: string }) => {
     if (!data.workoutId) throw new Error('workoutId is required')
+    if (
+      data.completedAt !== undefined &&
+      Number.isNaN(new Date(data.completedAt).getTime())
+    ) {
+      throw new Error('Invalid completedAt')
+    }
     return data
   })
   .handler(async ({ data }) => {
     const user = await requireUser()
     const db = getDb()
 
+    // Offline replays carry the time Done was tapped; never trust a future time.
+    const now = new Date()
+    const requested = data.completedAt ? new Date(data.completedAt) : now
+    const completedAt = requested > now ? now : requested
+
     const updatedRows = await db
       .update(workouts)
-      .set({ status: 'completed', completedAt: new Date() })
+      .set({ status: 'completed', completedAt })
       .where(
         and(
           eq(workouts.id, data.workoutId),
@@ -369,11 +380,20 @@ export const completeWorkout = createServerFn({ method: 'POST' })
       .returning()
 
     const updated = firstRow(updatedRows)
-    if (!updated) {
-      throw new Error('Workout not found or already completed')
-    }
+    if (updated) return updated
 
-    return updated
+    // Replayed from the offline outbox after an earlier attempt landed.
+    const existingRows = await db
+      .select()
+      .from(workouts)
+      .where(and(eq(workouts.id, data.workoutId), eq(workouts.userId, user.id)))
+      .limit(1)
+
+    const existing = firstRow(existingRows)
+    if (!existing) {
+      throw new Error('Workout not found')
+    }
+    return existing
   })
 
 export const listWorkouts = createServerFn({ method: 'GET' }).handler(
@@ -731,9 +751,9 @@ export const removeExerciseFromWorkout = createServerFn({ method: 'POST' })
       )
       .limit(1)
 
-    const owned = firstRow(ownedRows)
-    if (!owned) {
-      throw new Error('Workout exercise not found')
+    // Already gone: an offline replay of a removal that previously landed.
+    if (!firstRow(ownedRows)) {
+      return { ok: true as const }
     }
 
     await db
@@ -1210,13 +1230,51 @@ export const updateSet = createServerFn({ method: 'POST' })
     return updated
   })
 
+type NewSetValues = {
+  weight: number | null
+  reps: number | null
+  metricValue: number | null
+  durationSeconds: number | null
+}
+
+function isOptionalNonNegative(value: unknown, integer: boolean) {
+  return (
+    value === null ||
+    (typeof value === 'number' &&
+      Number.isFinite(value) &&
+      value >= 0 &&
+      (!integer || Number.isInteger(value)))
+  )
+}
+
 export const addSet = createServerFn({ method: 'POST' })
-  .validator((data: { workoutExerciseId: string }) => {
-    if (!data.workoutExerciseId) {
-      throw new Error('workoutExerciseId is required')
-    }
-    return data
-  })
+  .validator(
+    (data: {
+      workoutExerciseId: string
+      /** Client-generated id so offline replays don't create duplicates. */
+      setId?: string
+      values?: NewSetValues
+    }) => {
+      if (!data.workoutExerciseId) {
+        throw new Error('workoutExerciseId is required')
+      }
+      if (data.setId !== undefined && (typeof data.setId !== 'string' || !data.setId)) {
+        throw new Error('Invalid setId')
+      }
+      if (data.values) {
+        const { weight, reps, metricValue, durationSeconds } = data.values
+        if (
+          !isOptionalNonNegative(weight, false) ||
+          !isOptionalNonNegative(reps, true) ||
+          !isOptionalNonNegative(metricValue, false) ||
+          !isOptionalNonNegative(durationSeconds, true)
+        ) {
+          throw new Error('Invalid set values')
+        }
+      }
+      return data
+    },
+  )
   .handler(async ({ data }) => {
     const user = await requireUser()
     const db = getDb()
@@ -1235,6 +1293,21 @@ export const addSet = createServerFn({ method: 'POST' })
 
     if (!firstRow(ownedRows)) {
       throw new Error('Workout exercise not found')
+    }
+
+    if (data.setId) {
+      const existingRows = await db
+        .select()
+        .from(workoutSets)
+        .where(eq(workoutSets.id, data.setId))
+        .limit(1)
+      const existing = firstRow(existingRows)
+      if (existing) {
+        if (existing.workoutExerciseId !== data.workoutExerciseId) {
+          throw new Error('Set id already in use')
+        }
+        return existing
+      }
     }
 
     const countRows = await db
@@ -1256,13 +1329,15 @@ export const addSet = createServerFn({ method: 'POST' })
     const createdRows = await db
       .insert(workoutSets)
       .values({
-        id: createId(),
+        id: data.setId ?? createId(),
         workoutExerciseId: data.workoutExerciseId,
         setIndex: Number(setCount),
-        weight: lastSet?.weight ?? null,
-        reps: lastSet?.reps ?? null,
-        metricValue: lastSet?.metricValue ?? null,
-        durationSeconds: lastSet?.durationSeconds ?? null,
+        ...(data.values ?? {
+          weight: lastSet?.weight ?? null,
+          reps: lastSet?.reps ?? null,
+          metricValue: lastSet?.metricValue ?? null,
+          durationSeconds: lastSet?.durationSeconds ?? null,
+        }),
       })
       .returning()
 
@@ -1297,8 +1372,9 @@ export const removeSet = createServerFn({ method: 'POST' })
       .limit(1)
 
     const owned = firstRow(ownedRows)
+    // Already gone: an offline replay of a removal that previously landed.
     if (!owned) {
-      throw new Error('Set not found')
+      return { ok: true as const }
     }
 
     const countRows = await db

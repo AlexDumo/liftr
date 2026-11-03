@@ -6,7 +6,7 @@ import { tanstackStart } from '@tanstack/react-start/plugin/vite'
 import viteReact from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { cloudflare } from '@cloudflare/vite-plugin'
-import { VitePWA } from 'vite-plugin-pwa'
+import { offlineServiceWorker } from './service-worker/vite-plugin'
 
 const config = defineConfig({
   resolve: { tsconfigPaths: true },
@@ -16,7 +16,7 @@ const config = defineConfig({
     tailwindcss(),
     tanstackStart(),
     viteReact(),
-    VitePWA({ registerType: 'autoUpdate' }),
+    offlineServiceWorker(),
   ],
 })
 

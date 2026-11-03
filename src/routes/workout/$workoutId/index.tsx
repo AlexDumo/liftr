@@ -7,46 +7,80 @@ import {
 import { useServerFn } from '@tanstack/react-start'
 import { MagnifyingGlass, Trash } from '@phosphor-icons/react'
 import { useEffect, useState, useTransition } from 'react'
-import { getSession } from '#/lib/auth-session'
+import {
+  loadOfflineFirst,
+  loadSessionUser,
+  refreshSavedCopy,
+} from '#/lib/offline/load'
+import { needsConnectionMessage } from '#/lib/offline/network'
+import { applyOpToWorkoutPage, cacheKeys } from '#/lib/offline/ops'
+import { enqueue } from '#/lib/offline/outbox'
+import { readCache, writeCache } from '#/lib/offline/storage'
 import {
   addExerciseToWorkout,
-  completeWorkout,
   createCustomExercise,
   getWorkout,
+  getWorkoutExercise,
   listCustomExercises,
   listFavorites,
-  removeExerciseFromWorkout,
   searchExercises,
   toggleFavorite,
 } from '#/lib/workout.functions'
-import {
-  ExerciseListItem,
-} from '@/components/exercise-list-item'
+import { ExerciseListItem } from '@/components/exercise-list-item'
 import type { ExerciseListItemData } from '@/components/exercise-list-item'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 
 export const Route = createFileRoute('/workout/$workoutId/')({
+  // Client-only so the page can load from the device when offline.
+  ssr: false,
   beforeLoad: async () => {
-    const session = await getSession()
-    if (!session?.user) {
+    const user = await loadSessionUser()
+    if (!user) {
       throw redirect({ to: '/login' })
     }
   },
   loader: async ({ params }) => {
-    const detail = await getWorkout({ data: { workoutId: params.workoutId } })
-    const [favorites, customExercises] = await Promise.all([
-      listFavorites({
-        data: { dayId: detail.workout.dayId },
-      }),
-      listCustomExercises({
-        data: { dayId: detail.workout.dayId },
-      }),
-    ])
-    return { detail, favorites, customExercises }
+    return loadOfflineFirst(workoutPageSource(params.workoutId))
   },
   component: WorkoutSelectionPage,
 })
+
+async function fetchWorkoutPage(workoutId: string) {
+  const detail = await getWorkout({ data: { workoutId } })
+  const [favorites, customExercises] = await Promise.all([
+    listFavorites({
+      data: { dayId: detail.workout.dayId },
+    }),
+    listCustomExercises({
+      data: { dayId: detail.workout.dayId },
+    }),
+  ])
+  return { detail, favorites, customExercises }
+}
+
+function workoutPageSource(workoutId: string) {
+  return {
+    key: cacheKeys.workout(workoutId),
+    fetch: () => fetchWorkoutPage(workoutId),
+    apply: applyOpToWorkoutPage<Awaited<ReturnType<typeof fetchWorkoutPage>>>,
+  }
+}
+
+/**
+ * Saves each exercise in the session that isn't on the device yet, so it can
+ * still be opened if the signal drops mid-workout.
+ */
+function saveExercisesForOffline(workoutExerciseIds: string[]) {
+  if (!navigator.onLine) return
+  for (const workoutExerciseId of workoutExerciseIds) {
+    const key = cacheKeys.exercise(workoutExerciseId)
+    if (readCache(key) !== undefined) continue
+    void getWorkoutExercise({ data: { workoutExerciseId } })
+      .then((data) => writeCache(key, data))
+      .catch(() => {})
+  }
+}
 
 function WorkoutSelectionPage() {
   const { workoutId } = Route.useParams()
@@ -62,17 +96,15 @@ function WorkoutSelectionPage() {
   const toggleFavoriteFn = useServerFn(toggleFavorite)
   const addExerciseFn = useServerFn(addExerciseToWorkout)
   const createCustomExerciseFn = useServerFn(createCustomExercise)
-  const removeExerciseFn = useServerFn(removeExerciseFromWorkout)
-  const completeWorkoutFn = useServerFn(completeWorkout)
 
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [results, setResults] = useState<ExerciseListItemData[]>([])
   const [favorites, setFavorites] =
     useState<ExerciseListItemData[]>(initialFavorites)
-  const [customExercises, setCustomExercises] = useState<ExerciseListItemData[]>(
-    initialCustomExercises,
-  )
+  const [customExercises, setCustomExercises] = useState<
+    ExerciseListItemData[]
+  >(initialCustomExercises)
   const [showAddCustom, setShowAddCustom] = useState(false)
   const [customName, setCustomName] = useState('')
   const [isPending, startTransition] = useTransition()
@@ -82,6 +114,12 @@ function WorkoutSelectionPage() {
   useEffect(() => {
     setFavorites(initialFavorites)
   }, [initialFavorites])
+
+  const sessionExerciseIds = detail.exercises.map((item) => item.id).join(',')
+  useEffect(() => {
+    if (detail.workout.status !== 'in_progress') return
+    saveExercisesForOffline(sessionExerciseIds.split(',').filter(Boolean))
+  }, [sessionExerciseIds, detail.workout.status])
 
   useEffect(() => {
     setCustomExercises(initialCustomExercises)
@@ -110,7 +148,7 @@ function WorkoutSelectionPage() {
         if (!cancelled) setResults(rows)
       })
       .catch(() => {
-        if (!cancelled) setError('Search failed')
+        if (!cancelled) setError(needsConnectionMessage('Search failed'))
       })
       .finally(() => {
         if (!cancelled) setSearching(false)
@@ -157,7 +195,7 @@ function WorkoutSelectionPage() {
           ),
         )
       } catch {
-        setError('Could not update favorite')
+        setError(needsConnectionMessage('Could not update favorite'))
       }
     })
   }
@@ -185,7 +223,9 @@ function WorkoutSelectionPage() {
 
         setCustomExercises((prev) => {
           if (prev.some((item) => item.id === exercise.id)) return prev
-          return [...prev, exercise].sort((a, b) => a.name.localeCompare(b.name))
+          return [...prev, exercise].sort((a, b) =>
+            a.name.localeCompare(b.name),
+          )
         })
 
         if (
@@ -205,6 +245,7 @@ function WorkoutSelectionPage() {
         }
 
         if (workoutExerciseId) {
+          refreshSavedCopy(workoutPageSource(workoutId))
           await navigate({
             to: '/workout/$workoutId/exercise/$workoutExerciseId',
             params: { workoutId, workoutExerciseId },
@@ -214,7 +255,7 @@ function WorkoutSelectionPage() {
 
         await router.invalidate()
       } catch {
-        setError('Could not create custom exercise')
+        setError(needsConnectionMessage('Could not create custom exercise'))
       }
     })
   }
@@ -226,12 +267,15 @@ function WorkoutSelectionPage() {
         const { workoutExerciseId } = await addExerciseFn({
           data: { workoutId, exerciseId },
         })
+        // The saved copy predates this exercise; refresh it in case the
+        // signal drops before the user comes back to this page.
+        refreshSavedCopy(workoutPageSource(workoutId))
         await navigate({
           to: '/workout/$workoutId/exercise/$workoutExerciseId',
           params: { workoutId, workoutExerciseId },
         })
       } catch {
-        setError('Could not add exercise')
+        setError(needsConnectionMessage('Could not add exercise'))
       }
     })
   }
@@ -239,15 +283,14 @@ function WorkoutSelectionPage() {
   const onRemoveExercise = (workoutExerciseId: string, name: string) => {
     if (!window.confirm(`Remove ${name} from this session?`)) return
 
-    startTransition(async () => {
-      setError(null)
-      try {
-        await removeExerciseFn({ data: { workoutExerciseId } })
-        await router.invalidate()
-      } catch {
-        setError('Could not remove exercise')
-      }
-    })
+    setError(null)
+    try {
+      enqueue({ kind: 'removeExercise', data: { workoutExerciseId } })
+    } catch {
+      setError('Could not remove exercise')
+      return
+    }
+    void router.invalidate()
   }
 
   const sessionExercises = detail.exercises
@@ -255,16 +298,21 @@ function WorkoutSelectionPage() {
   const onDone = () => {
     if (!window.confirm('Finish this workout day?')) return
 
-    startTransition(async () => {
-      setError(null)
-      try {
-        await completeWorkoutFn({ data: { workoutId } })
-        await router.invalidate()
-        await navigate({ to: '/' })
-      } catch {
-        setError('Could not finish workout')
-      }
-    })
+    setError(null)
+    try {
+      enqueue({
+        kind: 'completeWorkout',
+        data: {
+          workoutId,
+          dayId: detail.workout.dayId,
+          completedAt: new Date().toISOString(),
+        },
+      })
+    } catch {
+      setError('Could not finish workout')
+      return
+    }
+    void navigate({ to: '/' })
   }
 
   return (
@@ -472,7 +520,10 @@ function WorkoutSelectionPage() {
                     autoCorrect="off"
                     autoFocus
                   />
-                  <Button type="submit" disabled={isPending || !customName.trim()}>
+                  <Button
+                    type="submit"
+                    disabled={isPending || !customName.trim()}
+                  >
                     Add
                   </Button>
                   <Button

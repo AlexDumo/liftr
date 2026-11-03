@@ -4,9 +4,8 @@ import {
   useNavigate,
   useRouter,
 } from '@tanstack/react-router'
-import { useServerFn } from '@tanstack/react-start'
 import { Plus, Trash } from '@phosphor-icons/react'
-import { useEffect, useMemo, useState, useTransition } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ExerciseWeightHistoryChart } from '@/components/exercise-weight-history-chart'
 import {
   CardioDurationInput,
@@ -27,28 +26,23 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
-import { getSession } from '#/lib/auth-session'
-import {
-  formatCardioRate,
-  type CardioRateMode,
-} from '#/lib/cardio-rate'
-import {
-  formatDurationMmSs,
-  parseDurationMmSs,
-} from '#/lib/duration-input'
+import { formatCardioRate, type CardioRateMode } from '#/lib/cardio-rate'
+import { formatDurationMmSs, parseDurationMmSs } from '#/lib/duration-input'
 import {
   formatRepMaxDelta,
   maxQualifyingWeightFromDrafts,
   mergeCurrentSessionPoint,
 } from '#/lib/exercise-weight-history'
+import { loadOfflineFirst, loadSessionUser } from '#/lib/offline/load'
 import {
-  addSet,
-  getWorkoutExercise,
-  removeSet,
-  updateExerciseCardioPref,
-  updateExerciseWeightPref,
-  updateSet,
-} from '#/lib/workout.functions'
+  applyOpToExercisePage,
+  cacheKeys,
+  type OutboxOp,
+  type SetValues,
+} from '#/lib/offline/ops'
+import { createClientId } from '#/lib/offline/network'
+import { enqueue } from '#/lib/offline/outbox'
+import { getWorkoutExercise } from '#/lib/workout.functions'
 import {
   DEFAULT_BAR_WEIGHT_LBS,
   fromPounds,
@@ -82,15 +76,22 @@ type LoaderSet = {
 export const Route = createFileRoute(
   '/workout/$workoutId/exercise/$workoutExerciseId',
 )({
+  // Client-only so the page can load from the device when offline.
+  ssr: false,
   beforeLoad: async () => {
-    const session = await getSession()
-    if (!session?.user) {
+    const user = await loadSessionUser()
+    if (!user) {
       throw redirect({ to: '/login' })
     }
   },
   loader: async ({ params }) => {
-    return getWorkoutExercise({
-      data: { workoutExerciseId: params.workoutExerciseId },
+    return loadOfflineFirst({
+      key: cacheKeys.exercise(params.workoutExerciseId),
+      fetch: () =>
+        getWorkoutExercise({
+          data: { workoutExerciseId: params.workoutExerciseId },
+        }),
+      apply: applyOpToExercisePage,
     })
   },
   component: ExerciseLoggingPage,
@@ -205,12 +206,6 @@ function ExerciseLoggingPage() {
   const navigate = useNavigate()
   const router = useRouter()
 
-  const updateSetFn = useServerFn(updateSet)
-  const addSetFn = useServerFn(addSet)
-  const removeSetFn = useServerFn(removeSet)
-  const updatePrefFn = useServerFn(updateExerciseWeightPref)
-  const updateCardioPrefFn = useServerFn(updateExerciseCardioPref)
-
   const [inputType, setInputType] = useState<WeightInputType>(
     data.weightInputType,
   )
@@ -229,13 +224,13 @@ function ExerciseLoggingPage() {
     toCardioDraft(data.workoutExercise.sets),
   )
   const [currentSetIndex, setCurrentSetIndex] = useState(0)
-  const [exerciseTab, setExerciseTab] = useState<'details' | 'history'>('details')
-  const [isPending, startTransition] = useTransition()
+  const [exerciseTab, setExerciseTab] = useState<'details' | 'history'>(
+    'details',
+  )
   const [error, setError] = useState<string | null>(null)
 
   const isCardio = isCardioInputType(inputType)
-  const resolvedBarWeightLbs =
-    parseBarWeightLbs(barWeight) ?? data.barWeightLbs
+  const resolvedBarWeightLbs = parseBarWeightLbs(barWeight) ?? data.barWeightLbs
   const sets = isCardio ? cardioSets : strengthSets
   const metricHeader = unitLabel.trim() || 'Amount'
 
@@ -266,6 +261,18 @@ function ExerciseLoggingPage() {
     data.cardioRateMode,
     data.workoutExercise.sets,
   ])
+
+  /** Saves changes on the device; the outbox syncs them when it can. */
+  const saveLocally = (ops: OutboxOp[], failureMessage: string): boolean => {
+    setError(null)
+    try {
+      for (const op of ops) enqueue(op)
+      return true
+    } catch {
+      setError(failureMessage)
+      return false
+    }
+  }
 
   const persistStrengthSets = (
     drafts: StrengthSetDraft[],
@@ -300,25 +307,18 @@ function ExerciseLoggingPage() {
       }
     }
 
-    startTransition(async () => {
-      setError(null)
-      try {
-        await Promise.all(
-          computed.map(({ draft, pounds }) =>
-            updateSetFn({
-              data: {
-                setId: draft.id,
-                mode: 'strength',
-                weight: pounds,
-                reps: parseOptionalInt(draft.reps),
-              },
-            }),
-          ),
-        )
-      } catch {
-        setError('Could not save set')
-      }
-    })
+    saveLocally(
+      computed.map(({ draft, pounds }) => ({
+        kind: 'updateSet',
+        data: {
+          setId: draft.id,
+          mode: 'strength',
+          weight: pounds,
+          reps: parseOptionalInt(draft.reps),
+        },
+      })),
+      'Could not save set',
+    )
   }
 
   const persistCardioSets = (drafts: CardioSetDraft[]) => {
@@ -346,25 +346,18 @@ function ExerciseLoggingPage() {
       }
     }
 
-    startTransition(async () => {
-      setError(null)
-      try {
-        await Promise.all(
-          drafts.map((draft) =>
-            updateSetFn({
-              data: {
-                setId: draft.id,
-                mode: 'cardio',
-                metricValue: parseOptionalNumber(draft.metric),
-                durationSeconds: parseDurationMmSs(draft.duration),
-              },
-            }),
-          ),
-        )
-      } catch {
-        setError('Could not save set')
-      }
-    })
+    saveLocally(
+      drafts.map((draft) => ({
+        kind: 'updateSet',
+        data: {
+          setId: draft.id,
+          mode: 'cardio',
+          metricValue: parseOptionalNumber(draft.metric),
+          durationSeconds: parseDurationMmSs(draft.duration),
+        },
+      })),
+      'Could not save set',
+    )
   }
 
   const applyStrengthCascade = (
@@ -433,34 +426,28 @@ function ExerciseLoggingPage() {
       }
     }
 
-    startTransition(async () => {
-      setError(null)
-      try {
-        const result = await updatePrefFn({
+    saveLocally(
+      [
+        {
+          kind: 'updateWeightPref',
           data: {
             exerciseId: data.workoutExercise.exercise.id,
             inputType,
             barWeightLbs: bar,
           },
-        })
-        setBarWeight(String(result.barWeightLbs))
-
-        await Promise.all(
-          computed.map(({ draft, pounds }) =>
-            updateSetFn({
-              data: {
-                setId: draft.id,
-                mode: 'strength',
-                weight: pounds,
-                reps: parseOptionalInt(draft.reps),
-              },
-            }),
-          ),
-        )
-      } catch {
-        setError('Could not save bar weight')
-      }
-    })
+        },
+        ...computed.map(({ draft, pounds }): OutboxOp => ({
+          kind: 'updateSet',
+          data: {
+            setId: draft.id,
+            mode: 'strength',
+            weight: pounds,
+            reps: parseOptionalInt(draft.reps),
+          },
+        })),
+      ],
+      'Could not save bar weight',
+    )
   }
 
   const onUnitLabelPersist = (value: string) => {
@@ -471,22 +458,19 @@ function ExerciseLoggingPage() {
       return
     }
 
-    startTransition(async () => {
-      setError(null)
-      try {
-        const result = await updateCardioPrefFn({
+    saveLocally(
+      [
+        {
+          kind: 'updateCardioPref',
           data: {
             exerciseId: data.workoutExercise.exercise.id,
             unitLabel: trimmed,
             rateMode,
           },
-        })
-        setUnitLabel(result.unitLabel)
-        setRateMode(result.rateMode)
-      } catch {
-        setError('Could not save unit label')
-      }
-    })
+        },
+      ],
+      'Could not save unit label',
+    )
   }
 
   const onRateModeChange = (nextMode: CardioRateMode) => {
@@ -496,22 +480,19 @@ function ExerciseLoggingPage() {
       return
     }
 
-    startTransition(async () => {
-      setError(null)
-      try {
-        const result = await updateCardioPrefFn({
+    saveLocally(
+      [
+        {
+          kind: 'updateCardioPref',
           data: {
             exerciseId: data.workoutExercise.exercise.id,
             unitLabel: trimmed,
             rateMode: nextMode,
           },
-        })
-        setUnitLabel(result.unitLabel)
-        setRateMode(result.rateMode)
-      } catch {
-        setError('Could not save rate mode')
-      }
-    })
+        },
+      ],
+      'Could not save rate mode',
+    )
   }
 
   const onInputTypeChange = (nextType: WeightInputType) => {
@@ -580,97 +561,113 @@ function ExerciseLoggingPage() {
       )
     }
 
-    startTransition(async () => {
-      setError(null)
-      try {
-        const result = await updatePrefFn({
+    const saved = saveLocally(
+      [
+        {
+          kind: 'updateWeightPref',
           data: {
             exerciseId: data.workoutExercise.exercise.id,
             inputType: nextType,
             barWeightLbs: nextType === 'barbell' ? nextBar : undefined,
           },
-        })
-        setBarWeight(String(result.barWeightLbs))
-
-        if (emptyExtraSetIds.length > 0) {
-          for (const setId of emptyExtraSetIds) {
-            await removeSetFn({ data: { setId } })
-          }
-          await router.invalidate()
-        }
-      } catch {
-        setError('Could not save input type')
-      }
-    })
+        },
+        ...emptyExtraSetIds.map((setId): OutboxOp => ({
+          kind: 'removeSet',
+          data: { setId },
+        })),
+      ],
+      'Could not save input type',
+    )
+    if (saved && emptyExtraSetIds.length > 0) {
+      void router.invalidate()
+    }
   }
 
   const onAddSet = () => {
-    startTransition(async () => {
-      setError(null)
-      try {
-        const created = await addSetFn({
-          data: { workoutExerciseId },
-        })
-        if (isCardio) {
-          const last = cardioSets[cardioSets.length - 1]
-          const newDraft: CardioSetDraft = {
-            id: created.id,
-            setIndex: created.setIndex,
-            metric: last?.metric ?? '',
-            duration: last?.duration ?? '',
-          }
-          setCardioSets((prev) => [...prev, newDraft])
-          await updateSetFn({
-            data: {
-              setId: newDraft.id,
-              mode: 'cardio',
-              metricValue: parseOptionalNumber(newDraft.metric),
-              durationSeconds: parseDurationMmSs(newDraft.duration),
-            },
-          })
-        } else {
-          const last = strengthSets[strengthSets.length - 1]
-          const newDraft: StrengthSetDraft = {
-            id: created.id,
-            setIndex: created.setIndex,
-            primary: last?.primary ?? '',
-            reps: last?.reps ?? '',
-          }
-          setStrengthSets((prev) => [...prev, newDraft])
-          const pounds = computeDraftPounds(
-            inputType,
-            { primary: newDraft.primary },
-            data.bodyWeightLbs,
-            resolvedBarWeightLbs,
-          )
-          await updateSetFn({
-            data: {
-              setId: newDraft.id,
-              mode: 'strength',
-              weight: pounds,
-              reps: parseOptionalInt(newDraft.reps),
-            },
-          })
-        }
-        setCurrentSetIndex(sets.length)
-        await router.invalidate()
-      } catch {
-        setError('Could not add set')
+    const setId = createClientId()
+    const setIndex = sets.length
+
+    if (isCardio) {
+      const last = cardioSets[cardioSets.length - 1]
+      const newDraft: CardioSetDraft = {
+        id: setId,
+        setIndex,
+        metric: last?.metric ?? '',
+        duration: last?.duration ?? '',
       }
-    })
+      const values: SetValues = {
+        weight: null,
+        reps: null,
+        metricValue: parseOptionalNumber(newDraft.metric),
+        durationSeconds: parseDurationMmSs(newDraft.duration),
+      }
+      if (
+        !saveLocally(
+          [{ kind: 'addSet', data: { workoutExerciseId, setId, values } }],
+          'Could not add set',
+        )
+      ) {
+        return
+      }
+      setCardioSets((prev) => [...prev, newDraft])
+    } else {
+      const last = strengthSets[strengthSets.length - 1]
+      const newDraft: StrengthSetDraft = {
+        id: setId,
+        setIndex,
+        primary: last?.primary ?? '',
+        reps: last?.reps ?? '',
+      }
+      const values: SetValues = {
+        weight: computeDraftPounds(
+          inputType,
+          { primary: newDraft.primary },
+          data.bodyWeightLbs,
+          resolvedBarWeightLbs,
+        ),
+        reps: parseOptionalInt(newDraft.reps),
+        metricValue: null,
+        durationSeconds: null,
+      }
+      if (
+        !saveLocally(
+          [{ kind: 'addSet', data: { workoutExerciseId, setId, values } }],
+          'Could not add set',
+        )
+      ) {
+        return
+      }
+      setStrengthSets((prev) => [...prev, newDraft])
+    }
+    setCurrentSetIndex(setIndex)
+    void router.invalidate()
   }
 
   const onRemoveSet = (setId: string) => {
     if (sets.length <= 1) return
-    startTransition(async () => {
-      setError(null)
-      try {
-        await removeSetFn({ data: { setId } })
-        await router.invalidate()
-      } catch {
-        setError('Could not remove set')
-      }
-    })
+    if (
+      !saveLocally(
+        [{ kind: 'removeSet', data: { setId } }],
+        'Could not remove set',
+      )
+    ) {
+      return
+    }
+    const removedIndex = sets.findIndex((set) => set.id === setId)
+    setStrengthSets((prev) =>
+      prev
+        .filter((set) => set.id !== setId)
+        .map((set, setIndex) => ({ ...set, setIndex })),
+    )
+    setCardioSets((prev) =>
+      prev
+        .filter((set) => set.id !== setId)
+        .map((set, setIndex) => ({ ...set, setIndex })),
+    )
+    setCurrentSetIndex((i) =>
+      Math.max(0, Math.min(i > removedIndex ? i - 1 : i, sets.length - 2)),
+    )
+    void router.invalidate()
   }
 
   const isLastSet = currentSetIndex >= sets.length - 1
@@ -765,7 +762,6 @@ function ExerciseLoggingPage() {
           variant="outline"
           size="lg"
           className="min-w-20 shrink-0 border-[var(--line)] bg-[var(--surface)] text-[var(--sea-ink)] hover:bg-[var(--surface-strong)] hover:text-[var(--sea-ink)]"
-          disabled={isPending}
           onClick={onCancel}
         >
           Cancel
@@ -845,15 +841,10 @@ function ExerciseLoggingPage() {
           isCardio || inputType === 'barbell' ? 'grid-cols-2' : 'grid-cols-1',
         )}
       >
-        <WeightInputTypeSelect
-          value={inputType}
-          disabled={isPending}
-          onChange={onInputTypeChange}
-        />
+        <WeightInputTypeSelect value={inputType} onChange={onInputTypeChange} />
         {!isCardio && inputType === 'barbell' ? (
           <BarWeightInput
             value={barWeight}
-            disabled={isPending}
             onChange={onBarWeightChange}
             onBlurPersist={onBarWeightPersist}
           />
@@ -861,7 +852,6 @@ function ExerciseLoggingPage() {
         {isCardio ? (
           <CardioUnitLabelInput
             value={unitLabel}
-            disabled={isPending}
             onChange={setUnitLabel}
             onBlurPersist={onUnitLabelPersist}
           />
@@ -873,7 +863,6 @@ function ExerciseLoggingPage() {
           <CardioRateModeSelect
             value={rateMode}
             unitLabel={unitLabel}
-            disabled={isPending}
             onChange={onRateModeChange}
           />
         </div>
@@ -904,71 +893,69 @@ function ExerciseLoggingPage() {
               })
 
               return (
-              <li
-                key={set.id}
-                className={cn(
-                  'rounded-md px-1 py-2 -mx-1',
-                  index === currentSetIndex &&
-                    'border border-primary bg-[var(--surface-strong)]',
-                  index < currentSetIndex && 'opacity-50',
-                )}
-                onClick={
-                  index === currentSetIndex
-                    ? undefined
-                    : () => setCurrentSetIndex(index)
-                }
-                onFocusCapture={() => {
-                  if (index !== currentSetIndex) {
-                    setCurrentSetIndex(index)
+                <li
+                  key={set.id}
+                  className={cn(
+                    'rounded-md px-1 py-2 -mx-1',
+                    index === currentSetIndex &&
+                      'border border-primary bg-[var(--surface-strong)]',
+                    index < currentSetIndex && 'opacity-50',
+                  )}
+                  onClick={
+                    index === currentSetIndex
+                      ? undefined
+                      : () => setCurrentSetIndex(index)
                   }
-                }}
-              >
-                <div className="grid grid-cols-[2.5rem_1fr_5.5rem_2.5rem] items-start gap-2">
-                <div className="flex h-11 items-center justify-center text-sm font-semibold text-[var(--sea-ink)]">
-                  {index + 1}
-                </div>
-                <CardioMetricInput
-                  setId={set.id}
-                  label={metricHeader}
-                  value={set.metric}
-                  disabled={isPending}
-                  onChange={(value) =>
-                    applyCardioCascade(index, { metric: value })
-                  }
-                  onBlurPersist={(value) =>
-                    cascadeAndPersistCardio(index, { metric: value })
-                  }
-                />
-                <CardioDurationInput
-                  setId={set.id}
-                  value={set.duration}
-                  disabled={isPending}
-                  onChange={(value) =>
-                    applyCardioCascade(index, { duration: value })
-                  }
-                  onBlurPersist={(value) =>
-                    cascadeAndPersistCardio(index, { duration: value })
-                  }
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="mt-5 size-11"
-                  disabled={isPending || cardioSets.length <= 1}
-                  aria-label={`Remove set ${index + 1}`}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    onRemoveSet(set.id)
+                  onFocusCapture={() => {
+                    if (index !== currentSetIndex) {
+                      setCurrentSetIndex(index)
+                    }
                   }}
                 >
-                  <Trash className="size-4" />
-                </Button>
-                </div>
-                <div className="pl-[calc(2.5rem+0.5rem)]">
-                  <CardioRateDisplay value={rateLabel} />
-                </div>
-              </li>
+                  <div className="grid grid-cols-[2.5rem_1fr_5.5rem_2.5rem] items-start gap-2">
+                    <div className="flex h-11 items-center justify-center text-sm font-semibold text-[var(--sea-ink)]">
+                      {index + 1}
+                    </div>
+                    <CardioMetricInput
+                      setId={set.id}
+                      label={metricHeader}
+                      value={set.metric}
+                      onChange={(value) =>
+                        applyCardioCascade(index, { metric: value })
+                      }
+                      onBlurPersist={(value) =>
+                        cascadeAndPersistCardio(index, { metric: value })
+                      }
+                    />
+                    <CardioDurationInput
+                      setId={set.id}
+                      value={set.duration}
+                      onChange={(value) =>
+                        applyCardioCascade(index, { duration: value })
+                      }
+                      onBlurPersist={(value) =>
+                        cascadeAndPersistCardio(index, { duration: value })
+                      }
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="mt-5 size-11"
+                      disabled={cardioSets.length <= 1}
+                      aria-label={`Remove set ${index + 1}`}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        onRemoveSet(set.id)
+                      }}
+                    >
+                      <Trash className="size-4" />
+                    </Button>
+                  </div>
+                  <div className="pl-[calc(2.5rem+0.5rem)]">
+                    <CardioRateDisplay value={rateLabel} />
+                  </div>
+                </li>
               )
             })}
           </ul>
@@ -1054,7 +1041,7 @@ function ExerciseLoggingPage() {
                   variant="ghost"
                   size="icon"
                   className="mt-5 size-11"
-                  disabled={isPending || strengthSets.length <= 1}
+                  disabled={strengthSets.length <= 1}
                   aria-label={`Remove set ${index + 1}`}
                   onClick={(event) => {
                     event.stopPropagation()
@@ -1075,7 +1062,8 @@ function ExerciseLoggingPage() {
             'mt-6 text-center text-sm',
             repMaxDelta.kind === 'above' && 'font-medium text-[var(--palm)]',
             repMaxDelta.kind === 'below' && 'text-[var(--sea-ink-soft)]',
-            repMaxDelta.kind === 'matching' && 'font-medium text-[var(--lagoon-deep)]',
+            repMaxDelta.kind === 'matching' &&
+              'font-medium text-[var(--lagoon-deep)]',
             (repMaxDelta.kind === 'no_current' ||
               repMaxDelta.kind === 'no_history') &&
               'text-[var(--sea-ink-soft)]',
@@ -1085,13 +1073,17 @@ function ExerciseLoggingPage() {
         </p>
       ) : null}
 
-      <div className={cn('grid grid-cols-2 gap-3', !isCardio && repMaxDelta ? 'mt-3' : 'mt-6')}>
+      <div
+        className={cn(
+          'grid grid-cols-2 gap-3',
+          !isCardio && repMaxDelta ? 'mt-3' : 'mt-6',
+        )}
+      >
         <Button
           type="button"
           variant="outline"
           size="lg"
           className="border-[var(--line)] bg-[var(--surface)] text-sm text-[var(--sea-ink)] hover:bg-[var(--surface-strong)] hover:text-[var(--sea-ink)]"
-          disabled={isPending}
           onClick={onAddSet}
         >
           <Plus className="size-4" data-icon="inline-start" />

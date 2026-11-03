@@ -2,8 +2,11 @@ import { createFileRoute, redirect, useNavigate } from '@tanstack/react-router'
 import { useServerFn } from '@tanstack/react-start'
 import { useState, useTransition } from 'react'
 import { authClient } from '#/lib/auth-client'
-import { getSession } from '#/lib/auth-session'
 import { formatLastWorkoutLabel } from '#/lib/format-last-workout'
+import { loadOfflineFirst, loadSessionUser } from '#/lib/offline/load'
+import { needsConnectionMessage } from '#/lib/offline/network'
+import { applyOpToHomePage, cacheKeys } from '#/lib/offline/ops'
+import { clearCache } from '#/lib/offline/storage'
 import { getActiveProfile } from '#/lib/profile.functions'
 import { getActiveWorkout, startWorkout } from '#/lib/workout.functions'
 import { Button } from '@/components/ui/button'
@@ -11,19 +14,27 @@ import { Button } from '@/components/ui/button'
 const isDev = import.meta.env.DEV
 
 export const Route = createFileRoute('/')({
+  // Client-only so the page can load from the device when offline.
+  ssr: false,
   beforeLoad: async () => {
-    const session = await getSession()
-    if (!session?.user) {
+    const user = await loadSessionUser()
+    if (!user) {
       throw redirect({ to: '/login' })
     }
-    return { user: session.user }
+    return { user }
   },
   loader: async () => {
-    const [active, activeProfile] = await Promise.all([
-      getActiveWorkout(),
-      getActiveProfile(),
-    ])
-    return { active, ...activeProfile }
+    return loadOfflineFirst({
+      key: cacheKeys.home,
+      fetch: async () => {
+        const [active, activeProfile] = await Promise.all([
+          getActiveWorkout(),
+          getActiveProfile(),
+        ])
+        return { active, ...activeProfile }
+      },
+      apply: applyOpToHomePage,
+    })
   },
   component: HomePage,
 })
@@ -36,9 +47,11 @@ function HomePage() {
   const startWorkoutFn = useServerFn(startWorkout)
   const [pendingDay, setPendingDay] = useState<string | null>(null)
   const [isPending, startTransition] = useTransition()
+  const [error, setError] = useState<string | null>(null)
 
   const begin = (dayId: string) => {
     setPendingDay(dayId)
+    setError(null)
     startTransition(async () => {
       try {
         const workout = await startWorkoutFn({ data: { dayId } })
@@ -46,6 +59,8 @@ function HomePage() {
           to: '/workout/$workoutId',
           params: { workoutId: workout.id },
         })
+      } catch {
+        setError(needsConnectionMessage('Could not start workout'))
       } finally {
         setPendingDay(null)
       }
@@ -91,6 +106,7 @@ function HomePage() {
               size="sm"
               onClick={() => {
                 void authClient.signOut().then(() => {
+                  clearCache()
                   void navigate({ to: '/login' })
                 })
               }}
@@ -140,6 +156,12 @@ function HomePage() {
           Change
         </Button>
       </div>
+
+      {error ? (
+        <p className="mb-3 text-sm text-destructive" role="alert">
+          {error}
+        </p>
+      ) : null}
 
       <div className="grid gap-3">
         {days.map((day) => {
