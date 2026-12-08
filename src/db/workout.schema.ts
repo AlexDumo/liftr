@@ -168,6 +168,8 @@ export const dayFavorites = sqliteTable(
     dayId: text('day_id')
       .notNull()
       .references(() => workoutDays.id, { onDelete: 'cascade' }),
+    // User-chosen order within the day, so favorites read as a routine.
+    sortOrder: integer('sort_order').notNull().default(0),
     createdAt: integer('created_at', { mode: 'timestamp_ms' })
       .default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`)
       .notNull(),

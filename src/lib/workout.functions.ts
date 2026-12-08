@@ -466,10 +466,79 @@ export const listFavorites = createServerFn({ method: 'GET' })
           eq(dayFavorites.dayId, data.dayId),
         ),
       )
-      .orderBy(asc(exercises.name))
+      .orderBy(asc(dayFavorites.sortOrder), asc(exercises.name))
 
     return rows.map((row) => mapExerciseRow(row.exercise, true))
   })
+
+/** Saves the user's order for a day's favorites (first id goes first). */
+export const reorderFavorites = createServerFn({ method: 'POST' })
+  .validator((data: { dayId: string; exerciseIds: string[] }) => {
+    if (!data.dayId) throw new Error('dayId is required')
+    if (
+      !Array.isArray(data.exerciseIds) ||
+      data.exerciseIds.some((id) => typeof id !== 'string' || !id) ||
+      new Set(data.exerciseIds).size !== data.exerciseIds.length
+    ) {
+      throw new Error('exerciseIds must be unique exercise ids')
+    }
+    return data
+  })
+  .handler(async ({ data }) => {
+    const user = await requireUser()
+    const db = getDb()
+
+    await requireOwnedDay(db, user.id, data.dayId)
+
+    const currentRows = await db
+      .select({ exerciseId: dayFavorites.exerciseId })
+      .from(dayFavorites)
+      .where(
+        and(
+          eq(dayFavorites.userId, user.id),
+          eq(dayFavorites.dayId, data.dayId),
+        ),
+      )
+    const current = new Set(currentRows.map((row) => row.exerciseId))
+    if (
+      current.size !== data.exerciseIds.length ||
+      data.exerciseIds.some((id) => !current.has(id))
+    ) {
+      throw new Error('Favorites changed; reload and try again')
+    }
+
+    if (data.exerciseIds.length === 0) return { ok: true as const }
+
+    const [first, ...rest] = data.exerciseIds.map((exerciseId, sortOrder) =>
+      db
+        .update(dayFavorites)
+        .set({ sortOrder })
+        .where(
+          and(
+            eq(dayFavorites.userId, user.id),
+            eq(dayFavorites.dayId, data.dayId),
+            eq(dayFavorites.exerciseId, exerciseId),
+          ),
+        ),
+    )
+    await db.batch([first, ...rest])
+
+    return { ok: true as const }
+  })
+
+/** The sort order that puts a new favorite at the end of the day's list. */
+async function nextFavoriteSortOrder(
+  db: ReturnType<typeof getDb>,
+  userId: string,
+  dayId: string,
+) {
+  const rows = await db
+    .select({ value: max(dayFavorites.sortOrder) })
+    .from(dayFavorites)
+    .where(and(eq(dayFavorites.userId, userId), eq(dayFavorites.dayId, dayId)))
+  const highest = firstRow(rows)?.value
+  return highest === null || highest === undefined ? 0 : highest + 1
+}
 
 export const listCustomExercises = createServerFn({ method: 'GET' })
   .validator((data: { dayId: string | null }) => ({
@@ -573,6 +642,7 @@ export const createCustomExercise = createServerFn({ method: 'POST' })
         userId: user.id,
         exerciseId: exercise.id,
         dayId: day.id,
+        sortOrder: await nextFavoriteSortOrder(db, user.id, day.id),
       })
     }
 
@@ -683,6 +753,7 @@ export const toggleFavorite = createServerFn({ method: 'POST' })
       userId: user.id,
       exerciseId: data.exerciseId,
       dayId: data.dayId,
+      sortOrder: await nextFavoriteSortOrder(db, user.id, data.dayId),
     })
     return { favorited: true }
   })

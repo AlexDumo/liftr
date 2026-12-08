@@ -5,7 +5,12 @@ import {
   useRouter,
 } from '@tanstack/react-router'
 import { useServerFn } from '@tanstack/react-start'
-import { MagnifyingGlass, Trash } from '@phosphor-icons/react'
+import {
+  ArrowDown,
+  ArrowUp,
+  MagnifyingGlass,
+  Trash,
+} from '@phosphor-icons/react'
 import { useEffect, useState, useTransition } from 'react'
 import {
   loadOfflineFirst,
@@ -23,6 +28,7 @@ import {
   getWorkoutExercise,
   listCustomExercises,
   listFavorites,
+  reorderFavorites,
   searchExercises,
   toggleFavorite,
 } from '#/lib/workout.functions'
@@ -94,6 +100,7 @@ function WorkoutSelectionPage() {
 
   const searchExercisesFn = useServerFn(searchExercises)
   const toggleFavoriteFn = useServerFn(toggleFavorite)
+  const reorderFavoritesFn = useServerFn(reorderFavorites)
   const addExerciseFn = useServerFn(addExerciseToWorkout)
   const createCustomExerciseFn = useServerFn(createCustomExercise)
 
@@ -105,6 +112,11 @@ function WorkoutSelectionPage() {
   const [customExercises, setCustomExercises] = useState<
     ExerciseListItemData[]
   >(initialCustomExercises)
+  // While reordering, the favorites as they were before, to cancel back to.
+  const [orderBeforeEdit, setOrderBeforeEdit] = useState<
+    ExerciseListItemData[] | null
+  >(null)
+  const reordering = orderBeforeEdit !== null
   const [showAddCustom, setShowAddCustom] = useState(false)
   const [customName, setCustomName] = useState('')
   const [isPending, startTransition] = useTransition()
@@ -176,9 +188,8 @@ function WorkoutSelectionPage() {
         setFavorites((prev) => {
           if (favorited) {
             if (prev.some((item) => item.id === exercise.id)) return prev
-            return [...prev, { ...exercise, favorited: true }].sort((a, b) =>
-              a.name.localeCompare(b.name),
-            )
+            // New favorites join the end of the day's routine.
+            return [...prev, { ...exercise, favorited: true }]
           }
           return prev.filter((item) => item.id !== exercise.id)
         })
@@ -201,6 +212,54 @@ function WorkoutSelectionPage() {
   }
 
   const isCompleted = detail.workout.status === 'completed'
+
+  const moveFavorite = (index: number, offset: -1 | 1) => {
+    setFavorites((prev) => {
+      const target = index + offset
+      if (target < 0 || target >= prev.length) return prev
+      const next = [...prev]
+      const [moved] = next.splice(index, 1)
+      next.splice(target, 0, moved)
+      return next
+    })
+  }
+
+  const onStartReorder = () => {
+    setError(null)
+    setOrderBeforeEdit(favorites)
+  }
+
+  const onCancelReorder = () => {
+    if (orderBeforeEdit) setFavorites(orderBeforeEdit)
+    setOrderBeforeEdit(null)
+  }
+
+  const onSaveReorder = () => {
+    const { dayId } = detail.workout
+    const before = orderBeforeEdit
+    if (!dayId || !before) return
+    const exerciseIds = favorites.map((item) => item.id)
+    if (exerciseIds.every((id, index) => before[index]?.id === id)) {
+      setOrderBeforeEdit(null)
+      return
+    }
+
+    startTransition(async () => {
+      setError(null)
+      try {
+        await reorderFavoritesFn({ data: { dayId, exerciseIds } })
+        setOrderBeforeEdit(null)
+        // Keep the saved copy in the new order for offline loads.
+        refreshSavedCopy(workoutPageSource(workoutId))
+      } catch {
+        setError(needsConnectionMessage('Could not save the new order'))
+      }
+    })
+  }
+
+  const loggedExerciseIds = new Set(
+    detail.exercises.map((item) => item.exercise.id),
+  )
 
   const onCreateCustomExercise = (
     name: string,
@@ -232,9 +291,7 @@ function WorkoutSelectionPage() {
           exercise.favorited &&
           !favorites.some((item) => item.id === exercise.id)
         ) {
-          setFavorites((prev) =>
-            [...prev, exercise].sort((a, b) => a.name.localeCompare(b.name)),
-          )
+          setFavorites((prev) => [...prev, exercise])
         }
 
         setCustomName('')
@@ -457,21 +514,88 @@ function WorkoutSelectionPage() {
       ) : (
         <>
           <section className="mb-6">
-            <h2 className="mb-2 text-xs font-semibold tracking-wide text-[var(--sea-ink-soft)] uppercase">
-              Favorites for {detail.workout.dayName || 'this day'}
-            </h2>
+            <div className="mb-2 flex items-center justify-between gap-3">
+              <h2 className="text-xs font-semibold tracking-wide text-[var(--sea-ink-soft)] uppercase">
+                Favorites for {detail.workout.dayName || 'this day'}
+              </h2>
+              {reordering ? (
+                <div className="flex shrink-0 gap-3">
+                  <button
+                    type="button"
+                    disabled={isPending}
+                    onClick={onCancelReorder}
+                    className="text-xs font-semibold text-[var(--sea-ink-soft)] hover:text-[var(--sea-ink)] disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isPending}
+                    onClick={onSaveReorder}
+                    className="text-xs font-semibold text-[var(--lagoon-deep)] disabled:opacity-50"
+                  >
+                    Save order
+                  </button>
+                </div>
+              ) : favorites.length > 1 && detail.workout.dayId ? (
+                <button
+                  type="button"
+                  disabled={isPending}
+                  onClick={onStartReorder}
+                  className="shrink-0 text-xs font-semibold text-[var(--lagoon-deep)] disabled:opacity-50"
+                >
+                  Reorder
+                </button>
+              ) : null}
+            </div>
             <div className="border border-[var(--line)] bg-[var(--surface)]">
               {favorites.length === 0 ? (
                 <p className="px-3 py-6 text-sm text-[var(--sea-ink-soft)]">
                   No favorites yet. Search for an exercise and tap the star to
                   bookmark it for this day.
                 </p>
+              ) : reordering ? (
+                <ol>
+                  {favorites.map((exercise, index) => (
+                    <li
+                      key={exercise.id}
+                      className="flex items-center gap-3 border-b border-[var(--line)] py-1 pl-1 last:border-b-0"
+                    >
+                      <span className="w-5 shrink-0 text-center font-mono text-sm text-[var(--sea-ink-soft)]">
+                        {index + 1}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate font-medium text-[var(--sea-ink)]">
+                        {exercise.name}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Move ${exercise.name} up`}
+                        disabled={isPending || index === 0}
+                        onClick={() => moveFavorite(index, -1)}
+                        className="flex size-11 shrink-0 items-center justify-center text-[var(--sea-ink-soft)] hover:text-[var(--lagoon-deep)] disabled:opacity-30"
+                      >
+                        <ArrowUp className="size-5" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Move ${exercise.name} down`}
+                        disabled={isPending || index === favorites.length - 1}
+                        onClick={() => moveFavorite(index, 1)}
+                        className="flex size-11 shrink-0 items-center justify-center text-[var(--sea-ink-soft)] hover:text-[var(--lagoon-deep)] disabled:opacity-30"
+                      >
+                        <ArrowDown className="size-5" />
+                      </button>
+                    </li>
+                  ))}
+                </ol>
               ) : (
-                favorites.map((exercise) => (
+                favorites.map((exercise, index) => (
                   <ExerciseListItem
                     key={exercise.id}
                     exercise={exercise}
                     busy={isPending}
+                    position={index + 1}
+                    logged={loggedExerciseIds.has(exercise.id)}
                     onSelect={() => onSelectExercise(exercise.id)}
                     onToggleFavorite={() => onToggleFavorite(exercise)}
                   />

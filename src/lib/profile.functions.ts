@@ -185,6 +185,7 @@ export const duplicateProfile = createServerFn({ method: 'POST' })
             .select({
               exerciseId: dayFavorites.exerciseId,
               dayId: dayFavorites.dayId,
+              sortOrder: dayFavorites.sortOrder,
             })
             .from(dayFavorites)
             .where(
@@ -213,7 +214,13 @@ export const duplicateProfile = createServerFn({ method: 'POST' })
           const dayIndex = dayIndexBySourceId.get(favorite.dayId)
           return dayIndex === undefined
             ? []
-            : [{ exerciseId: favorite.exerciseId, dayIndex }]
+            : [
+                {
+                  exerciseId: favorite.exerciseId,
+                  dayIndex,
+                  sortOrder: favorite.sortOrder,
+                },
+              ]
         }),
       },
     )

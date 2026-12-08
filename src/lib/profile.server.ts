@@ -18,9 +18,9 @@ function firstRow<T>(rows: T[]): T | undefined {
   return rows.length > 0 ? rows[0] : undefined
 }
 
-// D1 caps a query at 100 bound parameters; a favorite row binds 3 (plus
+// D1 caps a query at 100 bound parameters; a favorite row binds 4 (plus
 // the defaulted created_at), so stay well under that.
-const FAVORITE_INSERT_CHUNK = 25
+const FAVORITE_INSERT_CHUNK = 20
 
 /**
  * Creates a profile, its days, and optionally per-day favorites in one D1
@@ -34,7 +34,11 @@ export async function insertProfileWithDays(
   days: ProfileDayTemplate[],
   options: {
     id?: string
-    favorites?: Array<{ exerciseId: string; dayIndex: number }>
+    favorites?: Array<{
+      exerciseId: string
+      dayIndex: number
+      sortOrder?: number
+    }>
   } = {},
 ) {
   const profileId = options.id ?? crypto.randomUUID()
@@ -50,7 +54,14 @@ export async function insertProfileWithDays(
   const favoriteRows = (options.favorites ?? []).flatMap((favorite) => {
     const day = dayRows.at(favorite.dayIndex)
     return day
-      ? [{ userId, exerciseId: favorite.exerciseId, dayId: day.id }]
+      ? [
+          {
+            userId,
+            exerciseId: favorite.exerciseId,
+            dayId: day.id,
+            sortOrder: favorite.sortOrder ?? 0,
+          },
+        ]
       : []
   })
   const favoriteInserts = Array.from(

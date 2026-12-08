@@ -78,6 +78,13 @@
       "when": 1793712506630,
       "tag": "0010_workout_is_cardio",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796764650992,
+      "tag": "0011_day_favorite_order",
+      "breakpoints": true
     }
   ]
 }
